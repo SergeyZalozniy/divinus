@@ -1,5 +1,6 @@
 #include "media.h"
 #include "night.h"
+#include "talk.h"
 
 char audioOn = 0, udpOn = 0;
 /* Encoder channel of the sub stream, -1 while it is not running */
@@ -35,6 +36,10 @@ int save_audio_stream(hal_audframe *frame) {
     pack[0] = (len >> 8) & 0xFF;
     pack[1] = len & 0xFF;
     memcpy(pack + 2, frame->data[0], len);
+    /* audio.talk_mutes_mic: silence (not drop) the microphone while someone
+       talks through the speaker, so the stream timing stays intact */
+    if (app_config.audio_talk_mutes_mic && talk_active())
+        memset(pack + 2, 0, len);
 
     if (ringbuf_put(&audRing, pack, len + 2))
         audDrops++;
@@ -1139,6 +1144,8 @@ int sdk_start(void) {
                 ret, errstr(ret));
     }
 
+    media_speaker_start();
+
     short width = MAX(app_config.mp4_width, app_config.mjpeg_width);
     short height = MAX(app_config.mp4_height, app_config.mjpeg_height);
     short framerate = MAX(app_config.mp4_fps, app_config.mjpeg_fps);
@@ -1259,6 +1266,9 @@ int sdk_start(void) {
 }
 
 int sdk_stop(void) {
+    /* Before the SDK goes down: clears the output, releases the amplifier */
+    media_speaker_stop();
+
     pthread_join(vidPid, NULL);
 
     subIndex = -1;
@@ -1381,4 +1391,86 @@ int sdk_stop(void) {
 
     HAL_INFO("media", "SDK had stopped successfully!\n");
     return EXIT_SUCCESS;
+}
+
+/* Speaker / talkback. Only the HiSilicon V4 HAL has an audio output so far;
+   the others report the speaker as unsupported. */
+#if defined(__arm__) && !defined(__ARM_PCS_VFP)
+static int speaker_v4_open(unsigned int *rate, unsigned int *frameSamples) {
+    /* AI and AO share the codec clock: follow the microphone's rate */
+    unsigned int r = app_config.audio_enable && app_config.audio_srate ?
+        app_config.audio_srate : 8000;
+    if (v4_speaker_init(r, frameSamples)) return -1;
+    *rate = r;
+    return 0;
+}
+
+static int speaker_v4_volume(unsigned int percent) {
+    return v4_speaker_volume(percent);
+}
+
+static const talk_backend speaker_v4 = {
+    .open = speaker_v4_open,
+    .write = v4_speaker_send,
+    .clear = v4_speaker_clear,
+    .close = v4_speaker_deinit,
+    .volume = speaker_v4_volume,
+};
+#endif
+
+static const talk_backend *speaker_backend(void) {
+#if defined(__arm__) && !defined(__ARM_PCS_VFP)
+    if (plat == HAL_PLATFORM_V4 && v4_speaker_supported())
+        return &speaker_v4;
+#endif
+    return NULL;
+}
+
+bool media_speaker_supported(void) {
+    return speaker_backend() != NULL;
+}
+
+static void speaker_config(talk_config *c) {
+    memset(c, 0, sizeof(*c));
+    c->enable = app_config.audio_speaker_enable;
+    c->pinCount = app_config.audio_speaker_pin_count;
+    if (c->pinCount > TALK_MAX_PINS) c->pinCount = TALK_MAX_PINS;
+    for (int i = 0; i < c->pinCount; i++) {
+        c->pins[i] = app_config.audio_speaker_pins[i];
+        c->invert[i] = app_config.audio_speaker_pin_invert[i];
+    }
+    c->holdMs = app_config.audio_speaker_hold_ms;
+    c->volume = app_config.audio_out_volume;
+}
+
+int media_speaker_start(void) {
+    talk_config c;
+    speaker_config(&c);
+
+    /* A crashed run can have left the amplifier driven */
+    talk_release_pins(&c);
+
+    const talk_backend *be = speaker_backend();
+    if (!be) {
+        if (c.enable)
+            HAL_WARNING("media", "The speaker is not supported on this platform!\n");
+        return EXIT_FAILURE;
+    }
+    if (talk_init(be, &c)) {
+        HAL_DANGER("media", "Starting the speaker thread failed!\n");
+        return EXIT_FAILURE;
+    }
+
+    char pins[64] = "none";
+    int len = 0;
+    for (int i = 0; i < c.pinCount && len < (int)sizeof(pins) - 8; i++)
+        len += snprintf(pins + len, sizeof(pins) - len, "%s%d%s",
+            i ? "," : "", c.pins[i], c.invert[i] ? " (inverted)" : "");
+    HAL_INFO("media", "Speaker %s, volume %u, amplifier pins %s, hold %u ms\n",
+        c.enable ? "enabled" : "disabled", c.volume, pins, c.holdMs);
+    return EXIT_SUCCESS;
+}
+
+void media_speaker_stop(void) {
+    talk_stop();
 }

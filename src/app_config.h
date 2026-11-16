@@ -88,6 +88,14 @@ struct AppConfig {
     unsigned int audio_bitrate;
     int audio_gain;
     unsigned int audio_srate;
+    /* Speaker / talkback (POST /api/talk) */
+    bool audio_speaker_enable;
+    int audio_speaker_pins[4];          /* amplifier enable GPIOs */
+    bool audio_speaker_pin_invert[4];   /* per pin: active low */
+    int audio_speaker_pin_count;
+    unsigned int audio_speaker_hold_ms;
+    unsigned int audio_out_volume;      /* 0..100, 50 = 0 dB */
+    bool audio_talk_mutes_mic;
 
     // [mp4]
     bool mp4_enable;

@@ -2,6 +2,7 @@
 
 #include "v4_common.h"
 #include "v4_aud.h"
+#include "v4_ao.h"
 #include "v4_config.h"
 #include "v4_isp.h"
 #include "v4_rgn.h"
@@ -32,6 +33,13 @@ void *v4_audio_thread(void);
 
 void v4_audio_deinit(void);
 int v4_audio_init(int samplerate);
+
+int v4_speaker_supported(void);
+int v4_speaker_init(int samplerate, unsigned int *frameSamples);
+int v4_speaker_send(const short *pcm, unsigned int samples, int timeoutMs);
+void v4_speaker_clear(void);
+int v4_speaker_volume(unsigned int percent);
+void v4_speaker_deinit(void);
 
 int v4_channel_bind(char index);
 int v4_channel_create(char index, char mirror, char flip, char framerate);

@@ -45,6 +45,9 @@ int media_video_disable(char index, char jpeg);
 
 void media_audio_disable(void);
 int media_audio_enable(void);
+bool media_speaker_supported(void);
+int media_speaker_start(void);
+void media_speaker_stop(void);
 int media_mjpeg_disable(void);
 int media_mjpeg_enable(void);
 int media_mp4_disable(void);

@@ -161,6 +161,30 @@ int app_config_save(void) {
     fprintf(file, "  bitrate: %d\n", app_config.audio_bitrate);
     fprintf(file, "  gain: %d\n", app_config.audio_gain);
     fprintf(file, "  srate: %d\n", app_config.audio_srate);
+    fprintf(file, "  speaker_enable: %s\n", app_config.audio_speaker_enable ? "true" : "false");
+    fprintf(file, "  speaker_pins: [");
+    for (int i = 0; i < app_config.audio_speaker_pin_count; i++)
+        fprintf(file, "%s%d", i ? ", " : "", app_config.audio_speaker_pins[i]);
+    fprintf(file, "]\n");
+    {
+        bool mixed = false;
+        for (int i = 1; i < app_config.audio_speaker_pin_count; i++)
+            if (app_config.audio_speaker_pin_invert[i] != app_config.audio_speaker_pin_invert[0])
+                mixed = true;
+        if (mixed) {
+            fprintf(file, "  speaker_pin_invert: [");
+            for (int i = 0; i < app_config.audio_speaker_pin_count; i++)
+                fprintf(file, "%s%s", i ? ", " : "",
+                    app_config.audio_speaker_pin_invert[i] ? "true" : "false");
+            fprintf(file, "]\n");
+        } else
+            fprintf(file, "  speaker_pin_invert: %s\n",
+                app_config.audio_speaker_pin_count && app_config.audio_speaker_pin_invert[0] ?
+                "true" : "false");
+    }
+    fprintf(file, "  speaker_hold_ms: %u\n", app_config.audio_speaker_hold_ms);
+    fprintf(file, "  out_volume: %u\n", app_config.audio_out_volume);
+    fprintf(file, "  talk_mutes_mic: %s\n", app_config.audio_talk_mutes_mic ? "true" : "false");
 
     fprintf(file, "mp4:\n");
     fprintf(file, "  enable: %s\n", app_config.mp4_enable ? "true" : "false");
@@ -277,6 +301,82 @@ static void parse_ipqpdelta(struct IniConfig *ini, const char *section, int *val
         *value = val;
 }
 
+/* Values of an inline list "[a, b]" / "a, b" / "a", or of a block list
+   ("- a" lines); returns the count */
+static int parse_values(struct IniConfig *ini, const char *section,
+    const char *key, char out[][16], int max) {
+    char value[256];
+    int count = 0;
+
+    if (parse_param_value_n(ini, section, key, value, sizeof(value)) == CONFIG_OK &&
+        value[strspn(value, " \t")]) {
+        /* Inline; "[]" is an explicitly empty list */
+        char *state = NULL;
+        for (char *tok = strtok_r(value, "[], \t", &state); tok && count < max;
+            tok = strtok_r(NULL, "[], \t", &state))
+            snprintf(out[count++], 16, "%s", tok);
+        return count;
+    }
+
+    /* parse_list() complains about a missing key, most configs have none */
+    if (!strstr(ini->str, key))
+        return 0;
+
+    char entries[4][256];
+    unsigned int n = 0;
+    if (parse_list(ini, section, key, sizeof(entries) / sizeof(*entries), &n, entries) != CONFIG_OK)
+        return 0;
+    for (unsigned int i = 0; i < n && count < max; i++)
+        snprintf(out[count++], 16, "%.15s", entries[i]);
+    return count;
+}
+
+static int parse_bool_text(const char *text, bool *value) {
+    if (!strcasecmp(text, "true") || !strcasecmp(text, "yes") ||
+        !strcasecmp(text, "y") || !strcmp(text, "1")) *value = true;
+    else if (!strcasecmp(text, "false") || !strcasecmp(text, "no") ||
+        !strcasecmp(text, "n") || !strcmp(text, "0")) *value = false;
+    else return -1;
+    return 0;
+}
+
+/* audio: speaker_* keys, read whether the microphone is on or not */
+static void parse_speaker(struct IniConfig *ini) {
+    const int max = sizeof(app_config.audio_speaker_pins) / sizeof(*app_config.audio_speaker_pins);
+    char values[4][16];
+    int val, n;
+
+    parse_bool(ini, "audio", "speaker_enable", &app_config.audio_speaker_enable);
+
+    n = parse_values(ini, "audio", "speaker_pins", values, max);
+    app_config.audio_speaker_pin_count = 0;
+    for (int i = 0; i < n; i++) {
+        char *end = NULL;
+        long pin = strtol(values[i], &end, 10);
+        if (!*values[i] || *end || pin < 0 || pin > 511) {
+            HAL_WARNING("config", "Ignoring speaker pin '%s'\n", values[i]);
+            continue;
+        }
+        app_config.audio_speaker_pins[app_config.audio_speaker_pin_count++] = (int)pin;
+    }
+
+    /* One value for every pin, or one per pin */
+    n = parse_values(ini, "audio", "speaker_pin_invert", values, max);
+    if (n == 1) {
+        bool inv = false;
+        if (!parse_bool_text(values[0], &inv))
+            for (int i = 0; i < max; i++) app_config.audio_speaker_pin_invert[i] = inv;
+    } else
+        for (int i = 0; i < n; i++)
+            parse_bool_text(values[i], &app_config.audio_speaker_pin_invert[i]);
+
+    if (parse_int(ini, "audio", "speaker_hold_ms", 0, 600000, &val) == CONFIG_OK)
+        app_config.audio_speaker_hold_ms = val;
+    if (parse_int(ini, "audio", "out_volume", 0, 100, &val) == CONFIG_OK)
+        app_config.audio_out_volume = val;
+    parse_bool(ini, "audio", "talk_mutes_mic", &app_config.audio_talk_mutes_mic);
+}
+
 /* Encoder ROI: rectangle in percent of the encoded picture, relative QP */
 static void parse_roi(struct IniConfig *ini, const char *section, bool *enable,
     unsigned int *x, unsigned int *y, unsigned int *w, unsigned int *h, int *qpDelta) {
@@ -334,6 +434,12 @@ enum ConfigError app_config_parse(void) {
     app_config.audio_enable = false;
     app_config.audio_bitrate = 128;
     app_config.audio_gain = 0;
+    app_config.audio_speaker_enable = false;
+    app_config.audio_speaker_pin_count = 0;
+    memset(app_config.audio_speaker_pin_invert, 0, sizeof(app_config.audio_speaker_pin_invert));
+    app_config.audio_speaker_hold_ms = 2000;
+    app_config.audio_out_volume = 50;
+    app_config.audio_talk_mutes_mic = false;
     app_config.jpeg_enable = false;
     app_config.mp4_enable = false;
     app_config.mp4_intraRefresh = false;
@@ -630,6 +736,7 @@ enum ConfigError app_config_parse(void) {
         parse_int(&ini, "audio", "srate", 8000, 96000,
             &app_config.audio_srate);
     }
+    parse_speaker(&ini);
 
     parse_bool(&ini, "mp4", "enable", &app_config.mp4_enable);
     if (app_config.mp4_enable) {

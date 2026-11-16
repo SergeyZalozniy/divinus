@@ -91,6 +91,22 @@ With the sub stream enabled, the URL path picks the video stream: `/sub` or a pa
 - **bitrate**: Audio bitrate in kbps (e.g., `128`).
 - **gain**: Audio gain in decibels (e.g., `0` for no gain).
 - **srate**: Audio sampling rate in Hz (e.g., `44100`).
+- **speaker_enable**: Speaker / talkback output (`POST /api/talk`), default `false`. Only the HiSilicon
+  V4 HAL (Hi3516EV200/EV300, GK7205V200/V300) has an audio output so far; the others report it as unsupported.
+- **speaker_pins**: Amplifier enable GPIOs, driven while talking and released afterwards, e.g. `[64, 66]` (or a
+  `- 64` block list), default none. **Camera specific**: never copy them to another model without checking, a pin
+  can be something else there (e.g. GPIO 66 is the photocell input on the IVG-G6S bullet). Nothing is touched while
+  `speaker_enable` is `false`.
+- **speaker_pin_invert**: `true` for active-low amplifier pins, one value for all pins or a list (`[false, true]`),
+  default `false`.
+- **speaker_hold_ms**: How long the pins stay driven after the last talker, 0-600000, default `2000`. The output
+  device is closed at the same time.
+- **out_volume**: Speaker volume 0-100, default `50` (= 0 dB, unity); 0 is silent (-121 dB), below 50 linear in dB
+  from -60 dB, 100 = +6 dB. Majestic's name: `outputVolume`.
+- **talk_mutes_mic**: Silence the microphone while someone talks (keeps the stream timing), default `false`.
+
+The speaker shares the codec clock with the microphone and runs at `srate` when the microphone is on (8000 Hz
+otherwise); talkback audio is 8 kHz and resampled when they differ.
 
 ## MP4 section
 

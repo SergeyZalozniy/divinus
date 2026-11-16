@@ -4,6 +4,7 @@
 
 v4_isp_alg      v4_ae_lib = { .id = 0, .libName = "ae_lib" };
 v4_aud_impl     v4_aud;
+v4_ao_impl      v4_ao;
 v4_isp_alg      v4_awb_lib = { .id = 0, .libName = "awb_lib" };
 v4_config_impl  v4_config;
 v4_isp_impl     v4_isp;
@@ -51,6 +52,7 @@ void v4_hal_deinit(void)
     v4_vb_unload(&v4_vb);
     v4_rgn_unload(&v4_rgn);
     v4_isp_unload(&v4_isp);
+    memset(&v4_ao, 0, sizeof(v4_ao));
     v4_aud_unload(&v4_aud);
     v4_sys_unload(&v4_sys);
 }
@@ -63,6 +65,7 @@ int v4_hal_init(void)
         return ret;
     if (ret = v4_aud_load(&v4_aud))
         return ret;
+    v4_ao_load(&v4_ao, &v4_aud);
     if (ret = v4_isp_load(&v4_isp))
         return ret;
     if (ret = v4_rgn_load(&v4_rgn))
@@ -146,6 +149,135 @@ void *v4_audio_thread(void)
         usleep(5000);
     }
     fprintf(stderr, "[v4_aud] Shutting down capture thread...\n");
+}
+
+/* Speaker (audio output). AI and AO share the inner codec's I2S clock, so
+   the output runs at the capture rate when the microphone is on. */
+static char _v4_ao_chn = 0;
+static char _v4_ao_dev = 0;
+static char _v4_ao_on = 0;
+static unsigned int _v4_ao_seq = 0;
+static int _v4_ao_lasterr = 0;
+
+#define V4_AO_FRAME_SAMPLES 320
+#define V4_AO_FRAME_NUM 4
+
+int v4_speaker_supported(void)
+{
+    return v4_ao.available;
+}
+
+int v4_speaker_init(int samplerate, unsigned int *frameSamples)
+{
+    int ret;
+
+    if (!v4_ao.available)
+        return EXIT_FAILURE;
+    if (_v4_ao_on)
+        v4_speaker_deinit();
+
+    v4_aud_cnf config;
+    memset(&config, 0, sizeof(config));
+    config.rate = samplerate;
+    config.bit = V4_AUD_BIT_16;
+    config.intf = V4_AUD_INTF_I2S_MASTER;
+    config.stereoOn = 0;
+    config.expandOn = 0;
+    config.frmNum = V4_AO_FRAME_NUM;
+    config.packNumPerFrm = V4_AO_FRAME_SAMPLES;
+    config.chnNum = 1;
+    config.syncRxClkOn = 0;
+    config.i2sType = V4_AUD_I2ST_INNERCODEC;
+
+    if ((ret = v4_ao.fnSetPubAttr(_v4_ao_dev, &config))) {
+        /* Left enabled by an earlier run that did not clean up */
+        v4_ao.fnDisableChn(_v4_ao_dev, _v4_ao_chn);
+        v4_ao.fnDisable(_v4_ao_dev);
+        if ((ret = v4_ao.fnSetPubAttr(_v4_ao_dev, &config))) {
+            HAL_DANGER("v4_ao", "Setting the output attributes failed with %#x!\n", ret);
+            return ret;
+        }
+    }
+    if ((ret = v4_ao.fnEnable(_v4_ao_dev))) {
+        HAL_DANGER("v4_ao", "Enabling the output device failed with %#x!\n", ret);
+        return ret;
+    }
+    if ((ret = v4_ao.fnEnableChn(_v4_ao_dev, _v4_ao_chn))) {
+        HAL_DANGER("v4_ao", "Enabling the output channel failed with %#x!\n", ret);
+        v4_ao.fnDisable(_v4_ao_dev);
+        return ret;
+    }
+
+    _v4_ao_on = 1;
+    _v4_ao_lasterr = 0;
+    *frameSamples = V4_AO_FRAME_SAMPLES;
+    HAL_INFO("v4_ao", "Output enabled at %d Hz, %d x %d samples\n",
+        samplerate, V4_AO_FRAME_NUM, V4_AO_FRAME_SAMPLES);
+    return EXIT_SUCCESS;
+}
+
+int v4_speaker_send(const short *pcm, unsigned int samples, int timeoutMs)
+{
+    if (!_v4_ao_on)
+        return -1;
+
+    v4_aud_frm frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.bit = V4_AUD_BIT_16;
+    frame.stereoOn = 0;
+    frame.addr[0] = (char *)pcm;
+    frame.length = samples * sizeof(short);
+    frame.sequence = _v4_ao_seq++;
+
+    int ret = v4_ao.fnSendFrame(_v4_ao_dev, _v4_ao_chn, &frame, timeoutMs);
+    if (!ret)
+        return 0;
+    if ((unsigned int)ret == V4_AO_ERR_BUF_FULL || (unsigned int)ret == V4_AO_ERR_BUSY)
+        return 1;
+    if (ret != _v4_ao_lasterr) {
+        HAL_WARNING("v4_ao", "Sending a frame failed with %#x!\n", ret);
+        _v4_ao_lasterr = ret;
+    }
+    return -1;
+}
+
+void v4_speaker_clear(void)
+{
+    if (_v4_ao_on && v4_ao.fnClearChnBuf)
+        v4_ao.fnClearChnBuf(_v4_ao_dev, _v4_ao_chn);
+}
+
+/* 0 = silent (-121 dB), 50 = unity (0 dB), 100 = +6 dB; below 50 the scale
+   is linear in dB from -60, above it up to the SDK maximum */
+int v4_speaker_volume(unsigned int percent)
+{
+    int db;
+
+    if (!_v4_ao_on || !v4_ao.fnSetVolume)
+        return EXIT_FAILURE;
+    if (percent > 100) percent = 100;
+    if (!percent) db = V4_AO_VOLUME_MIN;
+    else if (percent <= 50) db = -60 + ((int)percent * 60 + 25) / 50;
+    else db = (((int)percent - 50) * V4_AO_VOLUME_MAX + 25) / 50;
+
+    int ret = v4_ao.fnSetVolume(_v4_ao_dev, db);
+    if (ret)
+        HAL_WARNING("v4_ao", "Setting the volume to %d dB failed with %#x!\n", db, ret);
+    return ret;
+}
+
+void v4_speaker_deinit(void)
+{
+    if (!_v4_ao_on)
+        return;
+    if (v4_ao.fnClearChnBuf)
+        v4_ao.fnClearChnBuf(_v4_ao_dev, _v4_ao_chn);
+    v4_ao.fnDisableChn(_v4_ao_dev, _v4_ao_chn);
+    v4_ao.fnDisable(_v4_ao_dev);
+    if (v4_ao.fnClrPubAttr)
+        v4_ao.fnClrPubAttr(_v4_ao_dev);
+    _v4_ao_on = 0;
+    HAL_INFO("v4_ao", "Output disabled\n");
 }
 
 int v4_channel_bind(char index)

@@ -48,6 +48,8 @@ const http_error_t http_errors[] = {
     {403, "Forbidden", "You have been denied access to this resource."},
     {404, "Not Found", "The requested resource was not found."},
     {405, "Method Not Allowed", "This method is not handled on this endpoint."},
+    {409, "Conflict", "The resource is disabled."},
+    {415, "Unsupported Media Type", "The request body format is not supported."},
     {500, "Internal Server Error", "An invalid operation was caught on this request."},
     {501, "Not Implemented", "The server does not support the functionality."}
 };
@@ -555,6 +557,12 @@ grant_access:
     }
 
     req->input[req->total] = '\0';
+    /* The header tokenizer must stop at the end of the headers: with no
+       header lines at all it would otherwise carry on into the body (and
+       write NULs into it, e.g. into the audio of /api/talk). The byte is
+       put back below. */
+    char bodyFirst = req->input[req->header_len];
+    req->input[req->header_len] = '\0';
     char *state = NULL;
     req->method = strtok_r(req->input, " \t\r\n", &state);
     req->uri = strtok_r(NULL, " \t", &state);
@@ -601,6 +609,7 @@ grant_access:
             break;
     }
 
+    req->input[req->header_len] = bodyFirst;
     req->payload = req->input + req->header_len;
 }
 
@@ -721,7 +730,8 @@ static bool respond_majestic(http_request_t *req) {
     }
 
     if (EQUALS(uri, "/api/v1/set")) {
-        /* Only nightMode.lightMonitor and nightMode.backlight are understood;
+        /* Only nightMode.lightMonitor, nightMode.backlight and
+           audio.outputVolume / audio.outputEnabled are understood;
            any other majestic key is accepted and ignored, so a stray one does
            not fail a client. A backlight value we cannot follow is refused. */
         const char *answer = "OK";
@@ -742,6 +752,22 @@ static bool respond_majestic(http_request_t *req) {
                     return true;
                 }
                 answer = app_config.ir_led_follow ? "auto" : "off";
+                continue;
+            }
+            if (EQUALS(key, "audio.outputVolume")) {
+                long result;
+                if (parse_ranged(value, 0, 100, &result)) {
+                    app_config.audio_out_volume = (unsigned int)result;
+                    talk_set_volume(app_config.audio_out_volume);
+                }
+                continue;
+            }
+            if (EQUALS(key, "audio.outputEnabled")) {
+                if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                    app_config.audio_speaker_enable = 1;
+                else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                    app_config.audio_speaker_enable = 0;
+                talk_set_enable(app_config.audio_speaker_enable);
                 continue;
             }
             if (!EQUALS(key, "nightMode.lightMonitor")) continue;
@@ -1218,6 +1244,143 @@ static void respond_network(http_request_t *req) {
     send_and_close(req->clntFd, response, respLen);
 }
 
+/* Requests whose body is a stream (talkback audio): dispatched as soon as
+   the headers are in, the handler takes the socket over */
+static bool streams_body(const char *input, int header_len) {
+    static const char *routes[] = { "POST /api/talk", "POST /play_audio" };
+    for (unsigned int i = 0; i < sizeof(routes) / sizeof(*routes); i++) {
+        size_t n = strlen(routes[i]);
+        if ((int)n < header_len && !strncmp(input, routes[i], n) &&
+            (input[n] == ' ' || input[n] == '?'))
+            return true;
+    }
+    return false;
+}
+
+/* Case-insensitive substring test (musl has no strcasestr without _GNU_SOURCE) */
+static bool contains_case(const char *text, const char *token) {
+    size_t n = strlen(token);
+    for (; text && *text; text++)
+        if (!strncasecmp(text, token, n)) return true;
+    return false;
+}
+
+static int talk_codec_from(const char *text, talk_codec *codec) {
+    if (!text) return -1;
+    if (!strncasecmp(text, "audio/", 6)) text += 6;
+    if (!strncasecmp(text, "x-", 2)) text += 2;
+    size_t n = strcspn(text, "; \t");
+    if ((n == 4 && !strncasecmp(text, "pcma", 4)) || (n == 4 && !strncasecmp(text, "alaw", 4)) ||
+        (n == 10 && !strncasecmp(text, "alaw-basic", 10)) || (n == 5 && !strncasecmp(text, "g711a", 5)))
+        *codec = TALK_CODEC_ALAW;
+    else if ((n == 4 && !strncasecmp(text, "pcmu", 4)) || (n == 4 && !strncasecmp(text, "ulaw", 4)) ||
+        (n == 5 && !strncasecmp(text, "mulaw", 5)) || (n == 5 && !strncasecmp(text, "basic", 5)) ||
+        (n == 5 && !strncasecmp(text, "g711u", 5)))
+        *codec = TALK_CODEC_ULAW;
+    else if ((n == 3 && !strncasecmp(text, "pcm", 3)) || (n == 5 && !strncasecmp(text, "s16le", 5)))
+        *codec = TALK_CODEC_S16LE;
+    else
+        return -1;
+    return 0;
+}
+
+/* POST /api/talk: the body is raw audio to play on the speaker, G.711 A-law
+   (default), mu-law or s16le, mono 8 kHz, open-ended (no Content-Length, as
+   Hikvision's two-way audio) or a clip with a Content-Length. Chosen by
+   ?codec=alaw|ulaw|pcm or the Content-Type (audio/pcma, audio/pcmu,
+   audio/pcm). Open-ended bodies are live (late audio is dropped, at most
+   ~200 ms queued) unless ?live=false. POST /play_audio (majestic
+   compatible): s16le at audio.srate.
+   After the 200 the socket belongs to the talk thread: it is not closed
+   here, and the body bytes read with the headers go along with it. */
+static void respond_talk(http_request_t *req, bool majestic) {
+    talk_request treq = { .codec = TALK_CODEC_ALAW, .inRate = 8000 };
+    bool codecSet = false;
+
+    if (!EQUALS(req->method, "POST")) {
+        send_http_error(req->clntFd, 405);
+        return;
+    }
+    if (!talk_supported()) {
+        send_http_error(req->clntFd, 501);
+        return;
+    }
+    if (!talk_enabled()) {
+        send_http_error(req->clntFd, 409);
+        return;
+    }
+
+    if (majestic) {
+        treq.codec = TALK_CODEC_S16LE;
+        treq.inRate = app_config.audio_srate ? app_config.audio_srate : 8000;
+        codecSet = true;
+    } else {
+        while (req->query) {
+            char *value = split(&req->query, "&");
+            if (!value || !*value) continue;
+            unescape_uri(value);
+            char *key = split(&value, "=");
+            if (!key || !*key || !value || !*value) continue;
+            if (EQUALS(key, "codec")) {
+                if (talk_codec_from(value, &treq.codec)) {
+                    send_http_error(req->clntFd, 415);
+                    return;
+                }
+                codecSet = true;
+            } else if (EQUALS(key, "live")) {
+                /* live=false: an open-ended body is played in full at the
+                   speaker's pace instead of dropping what is late */
+                treq.keepAll = EQUALS_CASE(value, "false") || EQUALS(value, "0");
+            }
+        }
+        if (!codecSet) {
+            char *type = request_header("Content-Type");
+            if (type && talk_codec_from(type, &treq.codec)) {
+                send_http_error(req->clntFd, 415);
+                return;
+            }
+        }
+    }
+
+    char *te = request_header("Transfer-Encoding");
+    treq.chunked = contains_case(te, "chunked");
+    treq.contentLength = treq.chunked ? -1 : req->paysize;
+
+    char peer[64] = "";
+    {
+        struct sockaddr_in sa;
+        socklen_t len = sizeof(sa);
+        if (!getpeername(req->clntFd, (struct sockaddr *)&sa, &len))
+            snprintf(peer, sizeof(peer), "%s:%u", inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+    }
+    treq.peer = peer;
+
+    /* curl and others wait for this before sending a larger body; a final
+       status alone would make them drop the upload */
+    char *expect = request_header("Expect");
+    if (contains_case(expect, "100-continue")) {
+        static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        send_to_fd(req->clntFd, (char *)cont, sizeof(cont) - 1);
+    }
+
+    static const char ok[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/plain\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    if (send_to_fd(req->clntFd, (char *)ok, sizeof(ok) - 1) < 0) {
+        close_socket_fd(req->clntFd);
+        req->clntFd = -1;
+        return;
+    }
+
+    int fd = req->clntFd;
+    req->clntFd = -1;
+    talk_start(fd, req->input + req->header_len,
+        req->total > req->header_len ? req->total - req->header_len : 0, &treq);
+}
+
 void respond_request(http_request_t *req) {
     char response[8192] = {0};
     int respLen = 0;
@@ -1329,6 +1492,16 @@ void respond_request(http_request_t *req) {
                 return;
             }
         }
+    }
+
+    if (EQUALS(req->uri, "/api/talk")) {
+        respond_talk(req, false);
+        return;
+    }
+
+    if (app_config.web_majestic_compat && EQUALS(req->uri, "/play_audio")) {
+        respond_talk(req, true);
+        return;
     }
 
     if (EQUALS(req->uri, "/exit")) {
@@ -1511,6 +1684,7 @@ void respond_request(http_request_t *req) {
 
     if (EQUALS(req->uri, "/api/audio")) {
         if (req->query) {
+            bool micChanged = false;
             while (req->query) {
                 char *value = split(&req->query, "&");
                 if (!value || !*value) continue;
@@ -1521,34 +1695,81 @@ void respond_request(http_request_t *req) {
                     long result;
                     if (parse_ranged(value, 32, 320, &result))
                         app_config.audio_bitrate = (unsigned int)result;
+                    micChanged = true;
                 } else if (EQUALS(key, "enable")) {
                     if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
                         app_config.audio_enable = 1;
                     else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
                         app_config.audio_enable = 0;
+                    micChanged = true;
                 } else if (EQUALS(key, "gain")) {
                     long result;
                     if (parse_ranged(value, -60, 30, &result))
                         app_config.audio_gain = (int)result;
+                    micChanged = true;
                 } else if (EQUALS(key, "srate")) {
                     long result;
                     if (parse_ranged(value, 8000, 96000, &result))
                         app_config.audio_srate = (unsigned int)result;
+                    micChanged = true;
+                } else if (EQUALS(key, "out_volume") || EQUALS(key, "outputVolume")) {
+                    long result;
+                    if (parse_ranged(value, 0, 100, &result)) {
+                        app_config.audio_out_volume = (unsigned int)result;
+                        talk_set_volume(app_config.audio_out_volume);
+                    }
+                } else if (EQUALS(key, "out_enable") || EQUALS(key, "outputEnabled")) {
+                    if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                        app_config.audio_speaker_enable = 1;
+                    else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                        app_config.audio_speaker_enable = 0;
+                    talk_set_enable(app_config.audio_speaker_enable);
+                } else if (EQUALS(key, "talk_mutes_mic")) {
+                    if (EQUALS_CASE(value, "true") || EQUALS(value, "1"))
+                        app_config.audio_talk_mutes_mic = 1;
+                    else if (EQUALS_CASE(value, "false") || EQUALS(value, "0"))
+                        app_config.audio_talk_mutes_mic = 0;
                 }
             }
 
-            media_audio_disable();
-            if (app_config.audio_enable) media_audio_enable();
+            if (micChanged) {
+                /* The speaker runs at the capture rate: let it reopen */
+                talk_flush();
+                media_audio_disable();
+                if (app_config.audio_enable) media_audio_enable();
+            }
         }
 
-        respLen = sprintf(response,
+        talk_status ts;
+        talk_get_status(&ts);
+        char pins[64] = "";
+        int pinsLen = 0;
+        for (int i = 0; i < app_config.audio_speaker_pin_count && pinsLen < (int)sizeof(pins) - 8; i++)
+            pinsLen += snprintf(pins + pinsLen, sizeof(pins) - pinsLen, "%s%d",
+                i ? "," : "", app_config.audio_speaker_pins[i]);
+
+        respLen = snprintf(response, sizeof(response),
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: application/json;charset=UTF-8\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "{\"enable\":%s,\"bitrate\":%d,\"gain\":%d,\"srate\":%d}",
+            "{\"enable\":%s,\"bitrate\":%d,\"gain\":%d,\"srate\":%d,"
+            "\"out_enable\":%s,\"out_volume\":%u,\"talk_mutes_mic\":%s,"
+            "\"speaker\":{\"supported\":%s,\"enabled\":%s,\"active\":%s,"
+            "\"output_open\":%s,\"amp_on\":%s,\"pins\":[%s],\"hold_ms\":%u,"
+            "\"sessions\":%lu,\"preempted\":%lu,\"idle_ends\":%lu,\"errors\":%lu,"
+            "\"samples_played\":%llu,\"samples_dropped\":%llu}}",
             app_config.audio_enable ? "true" : "false",
-            app_config.audio_bitrate, app_config.audio_gain, app_config.audio_srate);
+            app_config.audio_bitrate, app_config.audio_gain, app_config.audio_srate,
+            app_config.audio_speaker_enable ? "true" : "false",
+            app_config.audio_out_volume,
+            app_config.audio_talk_mutes_mic ? "true" : "false",
+            talk_supported() ? "true" : "false",
+            talk_supported() && app_config.audio_speaker_enable ? "true" : "false",
+            ts.active ? "true" : "false", ts.outputOpen ? "true" : "false",
+            ts.ampOn ? "true" : "false", pins, app_config.audio_speaker_hold_ms,
+            ts.sessions, ts.preempted, ts.idleEnds, ts.errors,
+            ts.samplesPlayed, ts.samplesDropped);
         send_and_close(req->clntFd, response, respLen);
         return;
     }
@@ -2656,7 +2877,8 @@ void *server_thread(void *vargp) {
                         }
                     }
 
-                    if (req->header_len > 0 && req->total >= req->header_len + req->paysize) {
+                    if (req->header_len > 0 && (req->total >= req->header_len + req->paysize ||
+                        streams_body(req->input, req->header_len))) {
                         parse_request(req);
                         if (req->clntFd != -1) {
                             fcntl(req->clntFd, F_SETFL, fcntl(req->clntFd, F_GETFL, 0) & ~O_NONBLOCK);

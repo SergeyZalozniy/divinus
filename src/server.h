@@ -33,6 +33,7 @@
 #include "network.h"
 #include "night.h"
 #include "record.h"
+#include "talk.h"
 #include "region.h"
 #include "watchdog.h"
 

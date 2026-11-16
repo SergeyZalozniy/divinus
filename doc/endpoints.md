@@ -282,24 +282,68 @@ Configures the H.26x sub stream (RTSP only), same parameters and response as `/a
 
 #### `/api/audio`
 
-Configures the audio parameters.
+Configures the audio parameters. Microphone keys restart the capture (and close the speaker output so it follows the
+new rate); the speaker keys apply at once. Persist with `/api/cmd?save`.
 
-| Method | Parameters | Description                   |
-|--------|------------|-------------------------------|
-| GET    | `enable`   | Enable/disable audio          |
-| GET    | `bitrate`  | Bits per second               |
-| GET    | `gain`     | Audio gain (dB amplification) |
-| GET    | `srate`    | Sample rate in Hz             |
+| Method | Parameters       | Description                                                 |
+|--------|------------------|-------------------------------------------------------------|
+| GET    | `enable`         | Enable/disable audio (microphone)                           |
+| GET    | `bitrate`        | Bits per second                                             |
+| GET    | `gain`           | Audio gain (dB amplification)                               |
+| GET    | `srate`          | Sample rate in Hz                                           |
+| GET    | `out_enable`     | Speaker on/off (`audio.speaker_enable`), alias `outputEnabled` |
+| GET    | `out_volume`     | Speaker volume 0-100 (50 = 0 dB), alias `outputVolume`      |
+| GET    | `talk_mutes_mic` | Silence the microphone while talking                        |
 
 **Response**
 ```json
 {
   "enable": true,
-  "bitrate": 32000,
-  "gain": 50,
-  "srate": 16000
+  "bitrate": 32,
+  "gain": 0,
+  "srate": 8000,
+  "out_enable": true,
+  "out_volume": 50,
+  "talk_mutes_mic": false,
+  "speaker": {
+    "supported": true, "enabled": true, "active": false, "output_open": false, "amp_on": false,
+    "pins": [64,66], "hold_ms": 2000, "sessions": 3, "preempted": 1, "idle_ends": 2, "errors": 0,
+    "samples_played": 48000, "samples_dropped": 0
+  }
 }
 ```
+
+`speaker.supported`: the platform has an audio output; `enabled`: supported and switched on; `active`: a talker is
+connected; `output_open` / `amp_on`: the output device and the amplifier pins are held (during a talk and
+`speaker_hold_ms` after it).
+
+#### `/api/talk`
+
+Plays the request body on the speaker (two-way audio / talkback). `POST` only, same Basic auth as the rest of the
+API; one talker at a time, **a new talker preempts the current one** (its connection is closed).
+
+| Request | Description |
+|---------|-------------|
+| Body | Raw mono 8 kHz audio: G.711 A-law (default), G.711 mu-law, or s16le PCM. No container, no RTP. |
+| Codec | `?codec=alaw\|ulaw\|pcm` (also `pcma`, `pcmu`, `s16le`), or `Content-Type: audio/pcma` / `audio/pcmu` / `audio/pcm` (also `audio/x-alaw-basic`, `audio/basic`). Anything else: 415. |
+| Length | No `Content-Length` (or 0, or chunked): an open-ended live stream, as Hikvision's `audioData`. With a `Content-Length`: a clip, played in full and the connection closed at its end. |
+| `?live=false` | Play an open-ended body in full at the speaker's pace instead of dropping late audio. |
+
+The `200 OK` (headers only, `Connection: close`) is sent as soon as the headers are in; the server answers
+`100 Continue` first when the client sent `Expect: 100-continue`. The session ends when the client closes, after
+the `Content-Length`, after **1.5 s without data**, or when preempted. Live streams keep at most ~200 ms queued: what
+the speaker cannot take in time is dropped, oldest first (so send in real time, e.g. 20-40 ms packets). A clip is
+read only as fast as it plays (TCP backpressure).
+
+Errors: 405 (not POST), 501 (no audio output on this platform), 409 (speaker disabled), 415 (codec).
+
+```sh
+# 2 s of tone as a clip (sox: -r 8000 -c 1 -e a-law -t raw)
+curl -u root:pass -H 'Content-Type: audio/pcma' --data-binary @tone.alaw http://cam/api/talk
+```
+
+With `system.web_majestic_compat`, `POST /play_audio` takes raw s16le mono at `audio.srate` (as majestic) and
+`/api/v1/set?audio.outputVolume=0..100` / `audio.outputEnabled=true|false` switch the speaker.
 
 ### Night Mode
 
