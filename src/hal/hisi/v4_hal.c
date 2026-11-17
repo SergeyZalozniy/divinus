@@ -1366,6 +1366,56 @@ finish:
     return ret;
 }
 
+/* The encoder fd can poll readable while QueryStatus reports no packs for
+ * the head frame (the vendor sample skips it too): count these wakeups per
+ * channel and report them at most once a minute instead of once per frame,
+ * with the status seen on the last one */
+#define V4_EMPTY_REPORT_SEC 60
+
+static unsigned int _v4_empty_count[V4_VENC_CHN_NUM];
+static v4_venc_stat _v4_empty_stat[V4_VENC_CHN_NUM];
+static struct timespec _v4_empty_last;
+static char _v4_empty_reported = 0;
+
+static void v4_video_empty_wakeup(int index, v4_venc_stat *stat)
+{
+    /* Static: only the stream thread calls this, and its stack is small */
+    static char list[512];
+    struct timespec now;
+    int len = 0;
+
+    _v4_empty_count[index]++;
+    _v4_empty_stat[index] = *stat;
+
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+    if (_v4_empty_reported &&
+        now.tv_sec - _v4_empty_last.tv_sec < V4_EMPTY_REPORT_SEC)
+        return;
+
+    list[0] = '\0';
+    for (int i = 0; i < V4_VENC_CHN_NUM; i++) {
+        if (!_v4_empty_count[i]) continue;
+        v4_venc_stat *s = &_v4_empty_stat[i];
+        len += snprintf(list + len, sizeof(list) - len, "%schannel %d: %u "
+            "(leftPics %u, leftFrames %u, leftRecvPics %u, leftEncPics %u)",
+            len ? ", " : "", i, _v4_empty_count[i], s->leftPics,
+            s->leftFrames, s->leftRecvPics, s->leftEncPics);
+        if (len >= (int)sizeof(list)) len = sizeof(list) - 1;
+        _v4_empty_count[i] = 0;
+    }
+
+    if (_v4_empty_reported)
+        HAL_WARNING("v4_venc", "Current frame is empty, skipped wakeups in the "
+            "last %ld s: %s\n", (long)(now.tv_sec - _v4_empty_last.tv_sec), list);
+    else
+        HAL_WARNING("v4_venc", "Current frame is empty, skipping it! %s; "
+            "further ones are counted and reported every %d s at most\n",
+            list, V4_EMPTY_REPORT_SEC);
+
+    _v4_empty_last = now;
+    _v4_empty_reported = 1;
+}
+
 void *v4_video_thread(void)
 {
     int ret, maxFd = 0;
@@ -1424,7 +1474,7 @@ void *v4_video_thread(void)
                     }
 
                     if (!stat.curPacks) {
-                        HAL_WARNING("v4_venc", "Current frame is empty, skipping it!\n");
+                        v4_video_empty_wakeup(i, &stat);
                         continue;
                     }
 
