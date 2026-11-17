@@ -39,23 +39,11 @@ struct __transfer_set_t {
 
 static unsigned int __frame_ts_video, __frame_ts_audio;
 
-static inline void __wait_out(int fd)
-{
-    struct pollfd p = { .fd = fd, .events = POLLOUT };
-    poll(&p, 1, 100);
-}
-
 static int __tcp_flush(struct connection_item_t *con)
 {
-    unsigned int sent = 0;
-    while (sent < con->tx_len) {
-        int r = send(con->client_fd, con->tx_buf + sent, con->tx_len - sent, 0);
-        if (r > 0) sent += r;
-        else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { __wait_out(con->client_fd); }
-        else { con->tx_len = 0; return FAILURE; }
-    }
+    int ret = __tcp_send_all(con, con->tx_buf, con->tx_len);
     con->tx_len = 0;
-    return SUCCESS;
+    return ret;
 }
 
 static int __tcp_flush_each(struct list_t *e, void *v)
@@ -69,9 +57,10 @@ static int __tcp_flush_each(struct list_t *e, void *v)
      * Testing track 0 here never flushed a client that set up audio alone. */
     if (!con->tx_buf || !con->tx_len) return SUCCESS;
     pthread_mutex_lock(&con->write_mutex);
-    int ret = __tcp_flush(con);
+    /* a client that failed loses its own data only, the others still get theirs */
+    __tcp_flush(con);
     pthread_mutex_unlock(&con->write_mutex);
-    return ret;
+    return SUCCESS;
 }
 
 /******************************************************************************
@@ -223,6 +212,8 @@ static inline int __rtp_send_eachconnection(struct list_t *e, void *v)
 
     MUST(con = trans->con, return FAILURE);
     if (!con->trans[track_id].server_port_rtp && !con->trans[track_id].is_tcp) return SUCCESS;
+    /* dropped while this frame was sent: skip it, the RTSP thread disconnects it */
+    if (con->trans[track_id].is_tcp && __tcp_is_dead(con)) return SUCCESS;
 
     rtp->packet.header.seq = htons(con->trans[track_id].rtp_seq);
     con->trans[track_id].rtp_timestamp = track_id ? __frame_ts_audio : __frame_ts_video;
@@ -237,6 +228,9 @@ static inline int __rtp_send_eachconnection(struct list_t *e, void *v)
         head[2] = (rtp->rtpsize >> 8) & 0xFF;
         head[3] = rtp->rtpsize & 0xFF;
 
+        /* A failed write drops this client only (__tcp_send_all marks it,
+         * the RTSP thread disconnects it): returning FAILURE here would also
+         * cut the frame short for every client after it in the list. */
         pthread_mutex_lock(&con->write_mutex);
         if (con->tx_buf) {
             int ok = 1;
@@ -251,37 +245,16 @@ static inline int __rtp_send_eachconnection(struct list_t *e, void *v)
             if (ok) {
                 con->trans[track_id].rtcp_packet_cnt += 1;
                 con->trans[track_id].rtcp_octet += rtp->rtpsize;
-                return SUCCESS;
             }
-            ERR("send (staged):%s\n", strerror(errno));
-            return FAILURE;
-        }
-        int sent_h = 0;
-        while (sent_h < 4) {
-            int r = send(con->client_fd, head + sent_h, 4 - sent_h, 0);
-            if (r > 0) sent_h += r;
-            else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { __wait_out(con->client_fd); }
-            else { sent_h = -1; break; }
-        }
-        if (sent_h == 4) {
-            int sent_b = 0;
-            while (sent_b < rtp->rtpsize) {
-                int r = send(con->client_fd, (char*)&(rtp->packet) + sent_b, rtp->rtpsize - sent_b, 0);
-                if (r > 0) sent_b += r;
-                else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { __wait_out(con->client_fd); }
-                else { sent_b = -1; break; }
-            }
-            send_bytes = sent_b;
-        } else {
-            send_bytes = -1;
-        }
-        pthread_mutex_unlock(&con->write_mutex);
-
-        if (send_bytes == rtp->rtpsize) {
-            con->trans[track_id].rtcp_packet_cnt += 1;
-            con->trans[track_id].rtcp_octet += rtp->rtpsize;
             return SUCCESS;
         }
+        if (__tcp_send_all(con, head, 4) == SUCCESS &&
+            __tcp_send_all(con, &(rtp->packet), rtp->rtpsize) == SUCCESS) {
+            con->trans[track_id].rtcp_packet_cnt += 1;
+            con->trans[track_id].rtcp_octet += rtp->rtpsize;
+        }
+        pthread_mutex_unlock(&con->write_mutex);
+        return SUCCESS;
     } else {
         char attempts = 0;
         do  {
@@ -300,9 +273,11 @@ static inline int __rtp_send_eachconnection(struct list_t *e, void *v)
         } while (++attempts < 10 && 
             send_bytes == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
     }
-    
+
+    /* this client loses the packet, the others after it in the list still
+       get it (e.g. ECONNREFUSED from a UDP client that went away) */
     ERR("send:%d:%s\n", send_bytes, strerror(errno));
-    return FAILURE;
+    return SUCCESS;
 }
 
 static inline int __rtp_send(struct nal_rtp_t *rtp, struct list_head_t *trans_list)
@@ -324,7 +299,7 @@ static inline int __rtp_setup_transfer(struct list_t *e, void *v)
     MUST(bufpool_attach(con->pool, con) == SUCCESS,
         return FAILURE);
 
-    if (con->con_state == __CON_S_PLAYING &&
+    if (con->con_state == __CON_S_PLAYING && !__tcp_is_dead(con) &&
         (trans_set->stream_id < 0 || con->stream_id == trans_set->stream_id)) {
 
         ASSERT(bufpool_get_free(trans_set->h->transfer_pool, &trans) == SUCCESS, ({
@@ -465,7 +440,12 @@ static inline int __rtcp_poll(struct list_t *e, void *v)
     MUST(con = trans->con, return FAILURE);
 
     if ((con->trans[*track_id].rtcp_tick)-- == 0) {
-        ASSERT(__rtcp_send_sr(con, *track_id) == SUCCESS, return FAILURE);
+        /* a client whose report could not be sent misses it alone (a TCP one
+         * is being dropped); rearm so it is not left without reports */
+        if (__rtcp_send_sr(con, *track_id) != SUCCESS) {
+            con->trans[*track_id].rtcp_tick = con->trans[*track_id].rtcp_tick_org;
+            return SUCCESS;
+        }
 
         /* postcondition check */
         DASSERT(con->trans[*track_id].rtcp_tick == 

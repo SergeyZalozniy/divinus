@@ -4,6 +4,9 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <arpa/inet.h>
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
 
 #include "rtsp_server.h"
 
@@ -118,9 +121,17 @@ struct connection_item_t {
      * per frame: on small SoCs a send() costs ~100 us whatever its size */
     unsigned char *tx_buf;
     unsigned int tx_len;
+    /* Set once by a sender thread when the client stopped taking data: no
+     * more media is queued for it and the RTSP thread disconnects it */
+    char tx_dead;
     struct list_t list_entry;
 };
 #define RTSP_TX_BATCH (64 * 1024)
+/* An interleaved client whose socket takes no byte for this long is dropped.
+ * Its kernel buffer (~1 MB, see the accept path) is already full by then, so
+ * it is seconds behind; waiting longer only holds the encoder thread, and
+ * every other client with it. */
+#define RTSP_TX_STALL_MS 2000
 
 struct transfer_item_t {
     struct list_t list_entry;
@@ -173,6 +184,8 @@ static inline void rtsp_lock(rtsp_handle h);
 static inline void rtsp_unlock(rtsp_handle h);
 static inline int __read_line(struct connection_item_t *p, char *buf);
 static inline int __transfer_item_cleaner(struct list_t *e);
+static inline void __tcp_drop(struct connection_item_t *con, const char *why);
+static inline int __tcp_send_all(struct connection_item_t *con, const void *buf, size_t len);
 
 /******************************************************************************
  *              INLINE FUNCTIONS
@@ -210,6 +223,82 @@ static inline int __read_line(struct connection_item_t *p, char *buf)
 
     /* check end of request */
     return !(SCMP(__TERM, buf));
+}
+
+static inline int __tcp_is_dead(struct connection_item_t *con)
+{
+    return __atomic_load_n(&con->tx_dead, __ATOMIC_ACQUIRE);
+}
+
+/* Called by a sender thread with con->write_mutex held. Only marks the
+ * connection: the RTSP thread owns it and detaches it once (the shutdown wakes
+ * its select() with EOF). Linger 0 makes the final close() reset the
+ * connection and free the unsent data instead of retransmitting it for
+ * minutes as an orphan. */
+static inline void __tcp_drop(struct connection_item_t *con, const char *why)
+{
+    struct linger lg = { 1, 0 };
+    char ip[INET_ADDRSTRLEN] = "?";
+
+    if (__tcp_is_dead(con)) return;
+    __atomic_store_n(&con->tx_dead, 1, __ATOMIC_RELEASE);
+
+    inet_ntop(AF_INET, &con->addr.sin_addr, ip, sizeof(ip));
+    ERR("dropping RTSP client %s:%u: %s\n", ip, ntohs(con->addr.sin_port), why);
+
+    setsockopt(con->client_fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    shutdown(con->client_fd, SHUT_RD);
+}
+
+static inline unsigned long long __tcp_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Writes all of buf to the client's non-blocking socket, called with
+ * con->write_mutex held. Waits for room as long as the peer keeps taking
+ * data, but gives up and drops the client after RTSP_TX_STALL_MS without a
+ * single byte written, or on any socket error. Without that limit a peer that
+ * vanished (or stopped reading) kept the calling sender thread here until the
+ * kernel gave up on the connection (~15 min of retransmissions), and that
+ * thread serves every client. */
+static inline int __tcp_send_all(struct connection_item_t *con, const void *buf, size_t len)
+{
+    size_t sent = 0;
+    unsigned long long since = 0;
+
+    if (__tcp_is_dead(con)) return FAILURE;
+
+    while (sent < len) {
+        int r = send(con->client_fd, (const char *)buf + sent, len - sent, MSG_NOSIGNAL);
+        if (r > 0) {
+            sent += r;
+            since = 0;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = { .fd = con->client_fd, .events = POLLOUT };
+            unsigned long long now = __tcp_now_ms();
+            if (!since) since = now;
+            if (now - since >= RTSP_TX_STALL_MS) {
+                char why[64];
+                snprintf(why, sizeof(why), "not reading, send buffer full for %d ms",
+                    RTSP_TX_STALL_MS);
+                __tcp_drop(con, why);
+                return FAILURE;
+            }
+            poll(&p, 1, 100);
+        } else {
+            char why[96];
+            snprintf(why, sizeof(why), "send: %s", r < 0 ? strerror(errno) : "no progress");
+            __tcp_drop(con, why);
+            return FAILURE;
+        }
+    }
+
+    return SUCCESS;
 }
 
 static inline unsigned long long __get_random_byte(unsigned *ctx)

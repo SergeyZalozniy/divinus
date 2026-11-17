@@ -17,6 +17,7 @@
 #include "rtcp.h"
 #include "bufpool.h"
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/ioctl.h>
 
 extern void request_idr_stream(int stream);
@@ -411,6 +412,14 @@ static int __message_proc_sock(struct list_t *e, void *p)
         return SUCCESS;
     }
 
+    /* a sender thread gave up on this client (__tcp_drop): disconnect it here,
+       where every connection is detached, so it happens exactly once */
+    if (__tcp_is_dead(con)) {
+        con->con_state = __CON_S_DISCONNECTED;
+        ASSERT(bufpool_detach(con->pool, con) == SUCCESS, ERR("connection detach failed\n"));
+        return SUCCESS;
+    }
+
     if (FD_ISSET(con->client_fd, &(socks->rfds))) {
         int first_char = fgetc(con->fp_tcp_read);
         if (first_char == '$') {
@@ -603,6 +612,7 @@ __connection_list_add(bufpool_handle con_pool, struct list_head_t *head, int fd,
     ASSERT((p->fp_tcp_write = fdopen(fd, "w")), goto error);
 
     p->tx_len = 0;
+    __atomic_store_n(&p->tx_dead, 0, __ATOMIC_RELEASE);
     if (!p->tx_buf) p->tx_buf = malloc(RTSP_TX_BATCH);
     p->con_state = __CON_S_INIT;
 
@@ -803,6 +813,21 @@ static inline int __accept_proc_sock(rtsp_handle h, int server_fd, struct sock_s
             int sz = 512 * 1024;
             if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &sz, sizeof(sz)))
                 setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+        }
+
+        /* Let the kernel end a connection to a peer that is gone within
+         * seconds instead of after ~15 min of retransmissions (tcp_retries2):
+         * unacknowledged data for 10 s, or 10 s idle and then no answer to
+         * keepalive probes (a client that vanished before PLAY). The error
+         * wakes this thread's select() and the connection is torn down. */
+        {
+            int on = 1, idle = 10, intvl = 5, cnt = 3;
+            unsigned int user_timeout = 10000;
+            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+            setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
         }
 
         /* update connection-list exclusively. A full pool refuses this client
