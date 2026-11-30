@@ -48,6 +48,7 @@ struct AppConfig {
     // [isp]
     bool mirror;
     bool flip;
+    bool low_delay;
     int antiflicker;
 
     // [osd]

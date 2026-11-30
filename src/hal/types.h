@@ -129,6 +129,8 @@ typedef struct {
     char roiEnable;
     unsigned char roiX, roiY, roiW, roiH;
     signed char roiQpDelta;
+    // VPSS low delay (v4 only): the encoder starts on part of a frame
+    char lowDelay;
 } hal_vidconfig;
 
 typedef struct {

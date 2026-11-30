@@ -43,6 +43,13 @@ typedef struct {
     v4_common_rect rect;
 } v4_vpss_crop;
 
+/* VPSS_LOW_DELAY_INFO_S: hand a frame on to the bound encoder once
+   lineCnt lines are written instead of after the whole frame */
+typedef struct {
+    int enable;
+    unsigned int lineCnt;
+} v4_vpss_ldly;
+
 typedef struct {
     v4_vpss_nmode mode;
     v4_common_compr compress;
@@ -73,6 +80,8 @@ typedef struct {
     int (*fnEnableChannel)(int group, int channel);
     int (*fnSetChannelConfig)(int group, int channel, v4_vpss_chn *config);
     int (*fnSetChannelCrop)(int group, int channel, v4_vpss_crop *config);
+    int (*fnGetLowDelay)(int group, int channel, v4_vpss_ldly *config);
+    int (*fnSetLowDelay)(int group, int channel, v4_vpss_ldly *config);
 } v4_vpss_impl;
 
 static int v4_vpss_load(v4_vpss_impl *vpss_lib) {
@@ -121,6 +130,12 @@ static int v4_vpss_load(v4_vpss_impl *vpss_lib) {
     // Optional, without it a scaled channel cannot crop to another aspect
     vpss_lib->fnSetChannelCrop = (int(*)(int group, int channel, v4_vpss_crop *config))
         dlsym(vpss_lib->handle, "HI_MPI_VPSS_SetChnCrop");
+
+    // Optional, a missing low delay only disables isp.low_delay
+    vpss_lib->fnGetLowDelay = (int(*)(int group, int channel, v4_vpss_ldly *config))
+        dlsym(vpss_lib->handle, "HI_MPI_VPSS_GetLowDelayAttr");
+    vpss_lib->fnSetLowDelay = (int(*)(int group, int channel, v4_vpss_ldly *config))
+        dlsym(vpss_lib->handle, "HI_MPI_VPSS_SetLowDelayAttr");
 
     return EXIT_SUCCESS;
 }

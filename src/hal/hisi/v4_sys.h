@@ -112,6 +112,8 @@ typedef struct {
 
     int (*fnGetViVpssMode)(v4_sys_oper *mode);
     int (*fnSetViVpssMode)(v4_sys_oper *mode);
+
+    int (*fnGetCurPts)(unsigned long long *pts);
 } v4_sys_impl;
 
 static int v4_sys_load(v4_sys_impl *sys_lib) {
@@ -162,6 +164,10 @@ static int v4_sys_load(v4_sys_impl *sys_lib) {
     if (!(sys_lib->fnSetViVpssMode = (int(*)(v4_sys_oper *mode))
         hal_symbol_load("v4_sys", sys_lib->handle, "HI_MPI_SYS_SetVIVPSSMode")))
         return EXIT_FAILURE;
+
+    // Optional, only for the DIVINUS_PTS_STATS debug output
+    sys_lib->fnGetCurPts = (int(*)(unsigned long long *pts))
+        dlsym(sys_lib->handle, "HI_MPI_SYS_GetCurPTS");
 
     return EXIT_SUCCESS;
 }

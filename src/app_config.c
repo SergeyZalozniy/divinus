@@ -119,6 +119,7 @@ int app_config_save(void) {
     fprintf(file, "isp:\n");
     fprintf(file, "  mirror: %s\n", app_config.mirror ? "true" : "false");
     fprintf(file, "  flip: %s\n", app_config.flip ? "true" : "false");
+    fprintf(file, "  low_delay: %s\n", app_config.low_delay ? "true" : "false");
     fprintf(file, "  antiflicker: %d\n", app_config.antiflicker);
 
     fprintf(file, "mdns:\n");
@@ -484,6 +485,7 @@ enum ConfigError app_config_parse(void) {
 
     app_config.mirror = false;
     app_config.flip = false;
+    app_config.low_delay = false;
     app_config.antiflicker = 0;
 
     app_config.night_mode_enable = false;
@@ -639,6 +641,7 @@ enum ConfigError app_config_parse(void) {
     err = parse_bool(&ini, "isp", "flip", &app_config.flip);
     if (err != CONFIG_OK)
         goto RET_ERR;
+    parse_bool(&ini, "isp", "low_delay", &app_config.low_delay);
     parse_int(&ini, "isp", "antiflicker", -1, 60, &app_config.antiflicker);
 
     parse_bool(&ini, "mdns", "enable", &app_config.mdns_enable);

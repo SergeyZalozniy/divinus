@@ -42,6 +42,7 @@ This document describes the fields that can be found within a configuration file
 
 - **mirror**: Boolean to turn on image mirroring (default: `false`).
 - **flip**: Boolean to turn on image flipping (default: `false`).
+- **low_delay**: Boolean to turn on VPSS low delay for the main H.264/H.265 stream: the VPSS channel hands each frame to the encoder once a quarter of its lines (rounded up to 16) are written instead of after the whole frame, as majestic's `isp.lowDelay`; only on HiSilicon/Goke v4 (Hi3516EV200/300, GK7205V200/300) at the moment (default: `false`). With `mirror` or `flip` on it is not applied (the stream runs without it and the log says so); a library without the call or a rejected setting is logged and the stream runs without it as well. No effect on the sub stream, JPEG or MJPEG.
 - **antiflicker**: Antiflicker setting in Hz (default: `60`).
 
 ## mDNS section

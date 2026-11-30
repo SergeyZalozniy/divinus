@@ -43,6 +43,8 @@ static int _v4_vb_extra_num = 0;
    encoder scales) from scaled ones (VPSS already scaled) and to resize
    the latter for a crop */
 static v4_vpss_chn _v4_vpss_attr[V4_VENC_CHN_NUM];
+/* VPSS channels this process switched to low delay */
+static char _v4_vpss_ldly_on[V4_VENC_CHN_NUM];
 
 void v4_hal_deinit(void)
 {
@@ -1018,6 +1020,78 @@ static void v4_video_roi(char index, hal_vidconfig *config)
     }
 }
 
+/* VPSS low delay (isp.low_delay): the VPSS channel hands a frame to the
+ * bound encoder once a quarter of its lines are written, not after the
+ * whole frame, as majestic's isp.lowDelay. Runs while the VPSS channel is
+ * configured but not enabled yet (v4_channel_bind enables it afterwards).
+ * Skipped when the channel mirrors or flips. A channel without it only gets
+ * it switched off when this process set it or the SDK reports it on, else
+ * nothing is written. Never fatal for the stream. */
+static void v4_video_lowdelay(char index, hal_vidconfig *config)
+{
+    int ret;
+    char want = config->lowDelay &&
+        (config->codec == HAL_VIDCODEC_H264 || config->codec == HAL_VIDCODEC_H265);
+    v4_vpss_chn *channel = &_v4_vpss_attr[(int)index];
+    unsigned int lines = ALIGN_UP(channel->dest.height / 4, 16);
+    v4_vpss_ldly ldly;
+
+    if (!v4_vpss.fnSetLowDelay) {
+        if (want)
+            HAL_WARNING("v4_vpss", "Low delay is unavailable on this library, "
+                "channel %d runs without it\n", index);
+        return;
+    }
+
+    memset(&ldly, 0, sizeof(ldly));
+    if (want && (channel->mirror || channel->flip)) {
+        HAL_WARNING("v4_vpss", "Low delay does not work with mirror or flip, "
+            "channel %d runs without it\n", index);
+        want = 0;
+    }
+
+    if (!want) {
+        /* Only a channel this process or the SDK reports in low delay is
+           written to, so with the option off nothing new is set */
+        char stale = _v4_vpss_ldly_on[(int)index];
+        if (v4_vpss.fnGetLowDelay &&
+            !v4_vpss.fnGetLowDelay(_v4_vpss_grp, index, &ldly) && ldly.enable)
+            stale = 1;
+        if (!stale) return;
+        ldly.enable = 0;
+        /* The line count may be checked even when disabling */
+        if (!ldly.lineCnt) ldly.lineCnt = lines;
+        if ((ret = v4_vpss.fnSetLowDelay(_v4_vpss_grp, index, &ldly)))
+            HAL_WARNING("v4_vpss", "Disabling low delay on channel %d failed "
+                "with %#x!\n", index, ret);
+        else {
+            _v4_vpss_ldly_on[(int)index] = 0;
+            HAL_INFO("v4_vpss", "Low delay disabled on channel %d\n", index);
+        }
+        return;
+    }
+
+    ldly.enable = 1;
+    ldly.lineCnt = lines;
+    if ((ret = v4_vpss.fnSetLowDelay(_v4_vpss_grp, index, &ldly))) {
+        HAL_WARNING("v4_vpss", "Enabling low delay (%u of %u lines) on channel "
+            "%d failed with %#x, it runs without it!\n", lines,
+            channel->dest.height, index, ret);
+        return;
+    }
+    _v4_vpss_ldly_on[(int)index] = 1;
+
+    memset(&ldly, 0, sizeof(ldly));
+    if (v4_vpss.fnGetLowDelay &&
+        !(ret = v4_vpss.fnGetLowDelay(_v4_vpss_grp, index, &ldly)))
+        HAL_INFO("v4_vpss", "Low delay on channel %d: %s, %u of %u lines\n",
+            index, ldly.enable ? "enabled" : "disabled", ldly.lineCnt,
+            channel->dest.height);
+    else
+        HAL_INFO("v4_vpss", "Low delay on channel %d: %u of %u lines (no "
+            "readback)\n", index, lines, channel->dest.height);
+}
+
 int v4_video_create(char index, hal_vidconfig *config)
 {
     int ret;
@@ -1164,6 +1238,8 @@ int v4_video_create(char index, hal_vidconfig *config)
     }
 
     v4_video_roi(index, config);
+
+    v4_video_lowdelay(index, config);
 
     {
         int count = -1;
@@ -1416,8 +1492,61 @@ static void v4_video_empty_wakeup(int index, v4_venc_stat *stat)
     _v4_empty_reported = 1;
 }
 
+/* Debug (DIVINUS_PTS_STATS=1 in the environment): the median of
+ * HI_MPI_SYS_GetCurPTS() minus the PTS of the frame's first pack, taken right
+ * after GetStream, i.e. how long ago the frame was stamped (capture) when its
+ * stream comes out of the encoder. Logged per channel every 5 s, nothing is
+ * measured without the variable. */
+#define V4_PTS_SAMPLES 256
+static struct {
+    unsigned int count;
+    unsigned int us[V4_PTS_SAMPLES];
+    struct timespec last;
+} _v4_pts[V4_VENC_CHN_NUM];
+
+static int v4_pts_cmp(const void *a, const void *b)
+{
+    unsigned int x = *(const unsigned int *)a, y = *(const unsigned int *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void v4_pts_sample(int index, unsigned long long framePts)
+{
+    unsigned long long now;
+    struct timespec ts;
+
+    if (v4_sys.fnGetCurPts(&now) || now < framePts) return;
+    if (_v4_pts[index].count < V4_PTS_SAMPLES)
+        _v4_pts[index].us[_v4_pts[index].count++] =
+            (unsigned int)MIN(now - framePts, 0xFFFFFFFFULL);
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (!_v4_pts[index].last.tv_sec) _v4_pts[index].last = ts;
+    if (ts.tv_sec - _v4_pts[index].last.tv_sec < 5) return;
+
+    unsigned int n = _v4_pts[index].count;
+    if (n) {
+        qsort(_v4_pts[index].us, n, sizeof(unsigned int), v4_pts_cmp);
+        HAL_INFO("v4_venc", "PTS age on channel %d: p50 %u us, min %u, max %u "
+            "(%u frames)\n", index, _v4_pts[index].us[n / 2],
+            _v4_pts[index].us[0], _v4_pts[index].us[n - 1], n);
+    }
+    _v4_pts[index].count = 0;
+    _v4_pts[index].last = ts;
+}
+
 void *v4_video_thread(void)
 {
+    const char *ptsEnv = getenv("DIVINUS_PTS_STATS");
+    char ptsStats = ptsEnv && *ptsEnv == '1';
+
+    if (ptsStats && !v4_sys.fnGetCurPts) {
+        HAL_WARNING("v4_venc", "DIVINUS_PTS_STATS: HI_MPI_SYS_GetCurPTS is "
+            "missing, no PTS statistics\n");
+        ptsStats = 0;
+    } else if (ptsStats)
+        HAL_INFO("v4_venc", "DIVINUS_PTS_STATS: logging the PTS age every 5 s\n");
+
     int ret, maxFd = 0;
 
     for (int i = 0; i < V4_VENC_CHN_NUM; i++) {
@@ -1496,6 +1625,9 @@ void *v4_video_thread(void)
                         if (stat.curPacks > 8) free(stream.packet);
                         break;
                     }
+
+                    if (ptsStats && stream.count)
+                        v4_pts_sample(i, stream.packet[0].timestamp);
 
                     if (v4_vid_cb) {
                         hal_vidstream outStrm;

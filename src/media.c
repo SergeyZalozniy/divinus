@@ -708,6 +708,7 @@ int media_mjpeg_enable(void) {
         config.framerate = app_config.mjpeg_fps;
         config.bitrate = app_config.mjpeg_bitrate;
         config.maxBitrate = app_config.mjpeg_bitrate * 5 / 4;
+        config.lowDelay = 0;
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
@@ -830,6 +831,7 @@ int media_mp4_enable(void) {
         config.roiW = app_config.mp4_roiW;
         config.roiH = app_config.mp4_roiH;
         config.roiQpDelta = app_config.mp4_roiQpDelta;
+        config.lowDelay = app_config.low_delay;
 
         switch (plat) {
 #if defined(__ARM_PCS_VFP)
@@ -956,6 +958,7 @@ int media_sub_enable(void) {
         config.roiW = app_config.sub_roiW;
         config.roiH = app_config.sub_roiH;
         config.roiQpDelta = app_config.sub_roiQpDelta;
+        config.lowDelay = 0;
 
         ret = EXIT_FAILURE;
 #if defined(__arm__) && !defined(__ARM_PCS_VFP)
